@@ -2,10 +2,28 @@ import { FileSystemAdapter, Notice, Plugin } from 'obsidian';
 import { spawn } from 'node:child_process';
 import { loadSettings, saveSettings } from './data';
 import { OpenVaultInVSCodeSettingsTab } from './SettingsTab';
+import { getElectronRemote, leaveFullScreen, placeVSCodeWindow, splitInHalves, type PlaceWindowResult } from './sideBySide';
 import { DEFAULT_SETTINGS, type OpenVaultInVSCodeSettings } from './types';
 
 const OPEN_COMMAND_ID = 'open-vault-root-in-vscode';
+const OPEN_COMMAND_NAME = 'Open vault root in VS Code';
+const SIDE_BY_SIDE_COMMAND_ID = 'open-vault-root-in-vscode-side-by-side';
+const SIDE_BY_SIDE_COMMAND_NAME = 'Open vault root in VS Code next to Obsidian';
 const LOG_PREFIX = '[Open Vault in VS Code]';
+
+/** A launcher that is still running after this time is the app itself, not a CLI that exits. */
+const STARTED_AFTER_MS = 250;
+/** macOS: `code` and `open` exit on their own. If one hangs, stop waiting instead of blocking the command forever. */
+const MACOS_EXIT_TIMEOUT_MS = 10_000;
+
+const PERMISSION_NOTICE =
+  'VS Code was opened, but Obsidian is not allowed to arrange its window. Turn on Obsidian in System Settings → Privacy & Security → Accessibility, then run the command again.';
+
+const PLACE_FAILURE_NOTICES: Record<Exclude<PlaceWindowResult, 'placed'>, string> = {
+  'no-permission': PERMISSION_NOTICE,
+  'window-not-found': 'VS Code was started, but its window for this vault was not found, so the windows were not arranged.',
+  'not-placed': 'VS Code was opened, but its window could not be moved to the right half of the screen.'
+};
 
 type Launcher = {
   command: string;
@@ -36,6 +54,14 @@ function toVSCodeUri(windowsPath: string): string {
   return `vscode://file${isUnc ? '//' : '/'}${encoded.join('/')}`;
 }
 
+/** macOS bundle ID of the app a launcher command starts. The `open` fallback always starts the stable VS Code. */
+function getBundleId(command: string): string {
+  if (/codium/i.test(command)) {
+    return 'com.vscodium';
+  }
+  return /insiders/i.test(command) ? 'com.microsoft.VSCodeInsiders' : 'com.microsoft.VSCode';
+}
+
 export default class OpenVaultInVSCodePlugin extends Plugin {
   settings: OpenVaultInVSCodeSettings = DEFAULT_SETTINGS;
 
@@ -44,9 +70,17 @@ export default class OpenVaultInVSCodePlugin extends Plugin {
 
     this.addCommand({
       id: OPEN_COMMAND_ID,
-      name: 'Open vault root in VS Code',
+      name: OPEN_COMMAND_NAME,
       callback: () => this.openVaultRootInVSCode()
     });
+    this.addCommand({
+      id: SIDE_BY_SIDE_COMMAND_ID,
+      name: SIDE_BY_SIDE_COMMAND_NAME,
+      callback: () => this.openVaultRootSideBySide()
+    });
+
+    this.addRibbonIcon('code-2', OPEN_COMMAND_NAME, () => this.openVaultRootInVSCode());
+    this.addRibbonIcon('columns', SIDE_BY_SIDE_COMMAND_NAME, () => this.openVaultRootSideBySide());
 
     this.addSettingTab(new OpenVaultInVSCodeSettingsTab(this.app, this));
   }
@@ -131,15 +165,18 @@ export default class OpenVaultInVSCodePlugin extends Plugin {
             return;
           }
 
+          // On macOS a late failure must still reach the next launcher, so wait for the exit code. Only the app
+          // binary itself (.app/Contents/MacOS/Code) keeps running when VS Code was not open before.
+          const waitForExit = process.platform === 'darwin' && !/\.app\/Contents\/MacOS\/[^/]+$/.test(launcher.command);
           const settleTimer = setTimeout(() => {
             child.unref();
             settle({ ok: true });
-          }, 250);
+          }, waitForExit ? MACOS_EXIT_TIMEOUT_MS : STARTED_AFTER_MS);
 
-          child.once('exit', (code) => {
+          child.once('exit', (code, signal) => {
             clearTimeout(settleTimer);
-            if (typeof code === 'number' && code !== 0) {
-              settle({ ok: false, reason: `${launcher.command} exited with code ${code}` });
+            if (code !== 0) {
+              settle({ ok: false, reason: `${launcher.command} exited with ${code === null ? `signal ${signal}` : `code ${code}`}` });
               return;
             }
 
@@ -153,24 +190,71 @@ export default class OpenVaultInVSCodePlugin extends Plugin {
     });
   }
 
-  private async openVaultRootInVSCode(): Promise<void> {
+  /** Returns the launcher that started VS Code, or null after telling the user why nothing was opened. */
+  private async openVaultRootInVSCode(): Promise<Launcher | null> {
     const vaultPath = this.getVaultBasePath();
 
     if (!vaultPath) {
       new Notice('Vault path is not available on this platform.');
-      return;
+      return null;
     }
 
     const failures: string[] = [];
     for (const launcher of this.getLaunchers(vaultPath)) {
       const result = await this.runLauncher(launcher);
       if (result.ok) {
-        return;
+        return launcher;
       }
       failures.push(result.reason);
     }
 
     console.error(`${LOG_PREFIX} Failed to launch VS Code:`, failures);
     new Notice('Failed to launch VS Code. Check plugin settings and CLI installation.');
+    return null;
+  }
+
+  /** Opens the vault in VS Code with Obsidian on the left and VS Code on the right half of Obsidian's screen. */
+  private async openVaultRootSideBySide(): Promise<void> {
+    if (process.platform !== 'darwin') {
+      new Notice('Arranging the windows side by side only works on macOS. Opening VS Code without it.');
+      await this.openVaultRootInVSCode();
+      return;
+    }
+
+    const remote = getElectronRemote();
+    // `true` lets macOS show its own permission dialog, which also adds Obsidian to the list in System Settings.
+    if (!remote.systemPreferences.isTrustedAccessibilityClient(true)) {
+      if (await this.openVaultRootInVSCode()) {
+        new Notice(PERMISSION_NOTICE, 0);
+      }
+      return;
+    }
+
+    const obsidianWindow = remote.getCurrentWindow();
+    await leaveFullScreen(obsidianWindow);
+    const { left, right } = splitInHalves(remote.screen.getDisplayMatching(obsidianWindow.getBounds()).workArea);
+
+    // If the vault is already open in VS Code on another desktop, macOS switches there. Being visible on all
+    // desktops during that time lets Obsidian come along; afterwards it stays on the desktop shown last.
+    obsidianWindow.setVisibleOnAllWorkspaces(true, { skipTransformProcessType: true });
+    try {
+      const launcher = await this.openVaultRootInVSCode();
+      if (!launcher) {
+        return;
+      }
+
+      const result = await placeVSCodeWindow(getBundleId(launcher.command), this.app.vault.getName(), right);
+      if (result !== 'placed') {
+        new Notice(PLACE_FAILURE_NOTICES[result], 0);
+        return;
+      }
+      obsidianWindow.setBounds(left);
+      obsidianWindow.moveTop();
+    } catch (error) {
+      console.error(`${LOG_PREFIX} Failed to arrange the windows:`, error);
+      new Notice(PLACE_FAILURE_NOTICES['not-placed'], 0);
+    } finally {
+      obsidianWindow.setVisibleOnAllWorkspaces(false, { skipTransformProcessType: true });
+    }
   }
 }
